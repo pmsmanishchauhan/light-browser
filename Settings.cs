@@ -50,6 +50,11 @@ public class AppSettings
     // Set to false in settings.json to get the engine's normal behaviour: those logins end when the profile's pages close.
     public bool KeepSignIns { get; set; } = true;
 
+    // Shows developer tools (F12) inside the window instead of in a separate one. Needs the engine's debugging port,
+    // which is open on 127.0.0.1 while the app runs, so any program on this PC could reach the open pages. Off by default.
+    // Takes effect the next time the app starts.
+    public bool DockDevTools { get; set; }
+
     // True once the desktop shortcut has been created. After that it is only repaired, so deleting it sticks.
     public bool DesktopShortcutOffered { get; set; }
 

@@ -43,12 +43,25 @@ public sealed record ProxySpec(string Server, string Host, int Port)
 
     // Chromium switches for the engine. A proxied engine also stops WebRTC from sending UDP outside the
     // proxy, which would otherwise show the real address to a website.
-    public static string EngineArguments(ProxySpec? proxy, AppSettings settings)
+    // debugPort > 0 opens the engine's debugging port on this machine's loopback address, which docked developer tools
+    // use (see the "Dock developer tools" menu item). Zero, the default, leaves it closed.
+    public static string EngineArguments(ProxySpec? proxy, AppSettings settings, int debugPort = 0)
     {
         var extra = !string.IsNullOrWhiteSpace(settings.BrowserArguments) ? settings.BrowserArguments.Trim()
             : settings.Mode == AppSettings.LowMemory ? "--disable-gpu" : "";
-        if (proxy == null) return extra;
-        return $"--proxy-server=\"{proxy.Server}\" --force-webrtc-ip-handling-policy=disable_non_proxied_udp {extra}".Trim();
+        var parts = new List<string>();
+        if (proxy != null)
+        {
+            parts.Add($"--proxy-server=\"{proxy.Server}\"");
+            parts.Add("--force-webrtc-ip-handling-policy=disable_non_proxied_udp");
+        }
+        if (debugPort > 0)
+        {
+            parts.Add($"--remote-debugging-port={debugPort}");
+            parts.Add($"--remote-allow-origins=http://127.0.0.1:{debugPort}");
+        }
+        if (extra != "") parts.Add(extra);
+        return string.Join(" ", parts);
     }
 }
 

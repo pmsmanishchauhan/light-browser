@@ -42,6 +42,9 @@ public class Profile : INotifyPropertyChanged
     // Tabs that were open when the app last closed; restored the next time the profile is opened.
     public List<string> OpenUrls { get; set; } = new();
 
+    // How many of the first OpenUrls were pinned tabs (pinned tabs are always the first ones).
+    public int PinnedCount { get; set; }
+
     public string Group
     {
         get => _group;
@@ -148,9 +151,52 @@ public class Profile : INotifyPropertyChanged
 public class BrowserTab : INotifyPropertyChanged
 {
     string _title = "New tab";
+    WebView2? _view;
+    bool _isLoading, _isPinned, _isPlayingAudio, _isMuted;
 
-    // View is null for a restored tab that has not been opened yet; it costs no memory until selected.
-    public WebView2? View { get; set; }
+    void Changed(params string[] names)
+    {
+        foreach (var n in names) PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(n));
+    }
+
+    // View is null for a restored tab that has not been opened yet, or one unloaded to save memory; it costs no memory
+    // until selected.
+    public WebView2? View
+    {
+        get => _view;
+        set { _view = value; Changed(nameof(IsSleeping)); }
+    }
+
+    // True while the tab's page is not loaded (shown dimmed, as in Brave).
+    public bool IsSleeping => _view == null;
+
+    // Pinned tabs sit at the start of the strip as small icons and have no close button.
+    public bool IsPinned
+    {
+        get => _isPinned;
+        set { _isPinned = value; Changed(nameof(IsPinned)); }
+    }
+
+    // The tab this one was opened from (a link, popup or "open in new tab"); a new tab is placed next to it.
+    public BrowserTab? OpenedBy { get; set; }
+
+    public bool IsPlayingAudio
+    {
+        get => _isPlayingAudio;
+        set { _isPlayingAudio = value; Changed(nameof(IsPlayingAudio), nameof(ShowAudio)); }
+    }
+
+    public bool IsMuted
+    {
+        get => _isMuted;
+        set { _isMuted = value; Changed(nameof(IsMuted), nameof(ShowAudio)); }
+    }
+
+    // The speaker icon is shown while the tab plays sound or is muted.
+    public bool ShowAudio => _isPlayingAudio || _isMuted;
+
+    // What a screen reader (and the UI tests) call the tab.
+    public override string ToString() => _title;
 
     public string? PendingUrl { get; set; }
 
@@ -168,7 +214,11 @@ public class BrowserTab : INotifyPropertyChanged
     // Last known address, kept so the tab can be restored even if its WebView2 died.
     public string? LastUrl { get; set; }
 
-    public bool IsLoading { get; set; }
+    public bool IsLoading
+    {
+        get => _isLoading;
+        set { if (_isLoading == value) return; _isLoading = value; Changed(nameof(IsLoading)); }
+    }
 
     // A tab opened in the background (Ctrl/middle-click) is not unloaded before it has had time to start loading.
     public DateTime ProtectedUntil { get; set; }

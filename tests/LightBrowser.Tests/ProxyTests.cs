@@ -79,6 +79,24 @@ public class ProxyTests : DataFolderTest
     }
 
     [Fact]
+    public void The_debugging_port_is_only_opened_when_asked_for_and_only_allows_its_own_page()
+    {
+        var settings = new AppSettings { Mode = AppSettings.Balanced };
+        var proxy = ProxySpec.Parse("socks5://h:1080")!;
+
+        Assert.DoesNotContain("remote-debugging", ProxySpec.EngineArguments(null, settings));
+        Assert.DoesNotContain("remote-debugging", ProxySpec.EngineArguments(proxy, settings, 0));
+        Assert.Equal("--remote-debugging-port=9333 --remote-allow-origins=http://127.0.0.1:9333", ProxySpec.EngineArguments(null, settings, 9333));
+        var withProxy = ProxySpec.EngineArguments(proxy, settings, 9333);
+        Assert.Contains("--proxy-server=\"socks5://h:1080\"", withProxy);
+        Assert.Contains("--remote-debugging-port=9333", withProxy);
+        Assert.DoesNotContain("allow-origins=*", withProxy);
+    }
+
+    [Fact]
+    public void Docked_developer_tools_are_off_by_default() => Assert.False(new AppSettings().DockDevTools);
+
+    [Fact]
     public void Low_RAM_adds_no_gpu_and_your_own_arguments_win()
     {
         var proxy = ProxySpec.Parse("h:1")!;

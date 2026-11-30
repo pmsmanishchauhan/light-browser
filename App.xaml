@@ -73,6 +73,13 @@
                     </ControlTemplate>
                 </Setter.Value>
             </Setter>
+            <Style.Triggers>
+                <!-- A pinned tab is a small icon at the start of the strip. -->
+                <DataTrigger Binding="{Binding IsPinned}" Value="True">
+                    <Setter Property="MinWidth" Value="58"/>
+                    <Setter Property="MaxWidth" Value="58"/>
+                </DataTrigger>
+            </Style.Triggers>
         </Style>
 
         <Style x:Key="Flat" TargetType="Button">

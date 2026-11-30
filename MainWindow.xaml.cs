@@ -307,10 +307,19 @@ RefreshView();
     static bool CaptureSession(Profile p)
     {
         if (p.Tabs.Count == 0) return false;   // not opened this run: keep what was saved before
-        var urls = p.Tabs.Select(CurrentUrl).Where(s => !string.IsNullOrEmpty(s) && s != "about:blank").Select(s => s!).ToList();
-        if (urls.SequenceEqual(p.OpenUrls)) return false;
+        var kept = p.Tabs.Select(t => (t.IsPinned, Url: CurrentUrl(t))).Where(x => !string.IsNullOrEmpty(x.Url) && x.Url != "about:blank").ToList();
+        var urls = kept.Select(x => x.Url!).ToList();
+        var pinned = kept.Count(x => x.IsPinned);   // pinned tabs are always the first ones
+        if (urls.SequenceEqual(p.OpenUrls) && pinned == p.PinnedCount) return false;
         p.OpenUrls = urls;
+        p.PinnedCount = pinned;
         return true;
+    }
+
+    // Marks the first PinnedCount restored tabs as pinned.
+    static void ApplyPinned(Profile p)
+    {
+        for (var i = 0; i < Math.Min(p.PinnedCount, p.Tabs.Count); i++) p.Tabs[i].IsPinned = true;
     }
 
     void SaveSession()
@@ -458,6 +467,7 @@ RefreshView();
 
     void HideAllViews()
     {
+        CloseDock();
         foreach (var pr in _store.Profiles)
             foreach (var t in pr.Tabs)
                 if (t.View != null)
@@ -495,6 +505,7 @@ RefreshView();
         var urls = p.OpenUrls.ToList();
         var first = NewTabAsync(p, urls[0]);   // adds its tab synchronously, so order is kept
         foreach (var url in urls.Skip(1)) AddLazyTab(p, url);
+        ApplyPinned(p);
         await first;
     }
 
@@ -800,7 +811,10 @@ RefreshView();
     async Task OpenSiteInProfileAsync(Profile p, string url)
     {
         if (p.Tabs.Count == 0)   // keep its saved tabs when it has not been opened this run
+        {
             foreach (var saved in p.OpenUrls) AddLazyTab(p, saved);
+            ApplyPinned(p);
+        }
 
         var existing = p.Tabs.FirstOrDefault(t => SameUrl(CurrentUrl(t), url));
         if (p == _current)
@@ -814,10 +828,15 @@ RefreshView();
 
     // ---- tabs -----------------------------------------------------------------------------
 
-    async Task<BrowserTab> NewTabAsync(Profile p, string? url)
+    // A tab opened from another tab (opener) is placed right after it; without one it goes to the end, or to "at".
+    async Task<BrowserTab> NewTabAsync(Profile p, string? url, BrowserTab? opener = null, int? at = null, bool pinned = false)
     {
-        var tab = new BrowserTab();
-        p.Tabs.Add(tab);
+        var tab = new BrowserTab { OpenedBy = opener != null && p.Tabs.Contains(opener) ? opener : null, IsPinned = pinned };
+        var index = at != null
+            ? TabOrder.Clamp(at.Value, pinned, TabOrder.PinnedCount(p.Tabs) + (pinned ? 1 : 0), p.Tabs.Count + 1)
+            : TabOrder.InsertIndex(p.Tabs, tab.OpenedBy);
+        p.Tabs.Insert(Math.Min(index, p.Tabs.Count), tab);
+        _dirty = true;
         await LoadTabAsync(p, tab, url);
         return tab;
     }
@@ -894,6 +913,11 @@ RefreshView();
             if (args.IsSuccess) ScheduleKeepSignIns(p, web);
         };
         web.HistoryChanged += (_, _) => { if (ActiveTab == tab) UpdateChrome(); };
+        // The speaker icon on the tab: shown while the page plays sound or the tab is muted. A tab muted before it was
+        // unloaded stays muted when it loads again.
+        web.IsDocumentPlayingAudioChanged += (_, _) => tab.IsPlayingAudio = web.IsDocumentPlayingAudio;
+        web.IsMutedChanged += (_, _) => tab.IsMuted = web.IsMuted;
+        if (tab.IsMuted) web.IsMuted = true;
 
         // Crash recovery. A crashed page renderer reloads its tab (at most 3 times in a row); a crashed
         // browser process takes every WebView2 down, so all tabs are rebuilt from their last address.
@@ -921,7 +945,7 @@ RefreshView();
             var previous = ActiveTab;
             if (_current != p) SelectProfileQuietly(p);
             if (_current != p) await ShowProfileAsync(p, openPages: false);
-            var popup = await NewTabAsync(p, null);
+            var popup = await NewTabAsync(p, null, previous);
             if (popup.View?.CoreWebView2 is { } popupWeb) args.NewWindow = popupWeb;
             else args.Handled = true;   // its engine could not start: no window, and nothing was sent
             if (background && previous != null && previous != popup && p.Tabs.Contains(previous) && previous.View != null)
@@ -957,9 +981,130 @@ RefreshView();
     // Low RAM starts the engine without GPU acceleration (about 25% less memory); it applies from the next start.
     Task<CoreWebView2Environment> CreateEnvironmentAsync(ProxySpec? proxy = null)
     {
-        var args = ProxySpec.EngineArguments(proxy, _settings);
+        var port = _settings.DockDevTools ? FreeLoopbackPort() : 0;
+        var args = ProxySpec.EngineArguments(proxy, _settings, port);
         var options = args == "" ? null : new CoreWebView2EnvironmentOptions { AdditionalBrowserArguments = args };
+        _debugPorts[proxy?.Server ?? ""] = port;
         return CoreWebView2Environment.CreateAsync(null, ProfileStore.DataDirFor(proxy), options);
+    }
+
+    // ---- developer tools, docked under the page --------------------------------------------
+
+    // The debugging port of each engine ("" is the main one, a proxy's server the proxy's own); 0 when it has none.
+    readonly Dictionary<string, int> _debugPorts = new();
+    BrowserTab? _devTab;
+    WebView2? _devView;
+    double _devHeight = 340;
+
+    static int FreeLoopbackPort()
+    {
+        var listener = new System.Net.Sockets.TcpListener(System.Net.IPAddress.Loopback, 0);
+        listener.Start();
+        try { return ((System.Net.IPEndPoint)listener.LocalEndpoint).Port; }
+        finally { listener.Stop(); }
+    }
+
+    // F12 / Ctrl+Shift+I: shows developer tools for the shown tab under the page, or hides them. Without the docked
+    // option (or if it fails) they open in a window of their own, which is all WebView2 offers by itself.
+    async Task ToggleDevToolsAsync()
+    {
+        if (ActiveTab is not { } tab || ActiveWeb is not { } web || _current is not { } p) return;
+        if (_devTab == tab) { CloseDock(); return; }
+        if (!_debugPorts.TryGetValue(p.ProxySpec?.Server ?? "", out var port) || port <= 0 || _env == null)
+        {
+            web.OpenDevToolsWindow();
+            return;
+        }
+        CloseDock();
+        try
+        {
+            var reply = await web.CallDevToolsProtocolMethodAsync("Target.getTargetInfo", "{}");
+            using var doc = System.Text.Json.JsonDocument.Parse(reply);
+            var id = doc.RootElement.GetProperty("targetInfo").GetProperty("targetId").GetString();
+            if (string.IsNullOrEmpty(id) || ActiveTab != tab) return;
+            await OpenDockAsync(p, tab, port, id);
+        }
+        catch (Exception ex)
+        {
+            CrashLog.Write("docked developer tools", ex);
+            CloseDock();
+            web.OpenDevToolsWindow();
+        }
+    }
+
+    async Task OpenDockAsync(Profile p, BrowserTab tab, int port, string targetId)
+    {
+        var view = new WebView2();
+        _devView = view;
+        _devTab = tab;
+        DevHost.Children.Add(view);
+        DevTitle.Text = "Developer tools - " + tab.Title;
+        DevRow.Height = new GridLength(_devHeight);
+        DevSplitter.Visibility = Visibility.Visible;
+        DevPanel.Visibility = Visibility.Visible;
+
+        var options = _env!.CreateCoreWebView2ControllerOptions();
+        options.ProfileName = "devtools";
+        options.IsInPrivateModeEnabled = true;   // nothing of it is kept
+        await view.EnsureCoreWebView2Async(_env, options);
+        if (_devView != view) return;   // closed while starting
+
+        var web = view.CoreWebView2;
+        var origin = $"http://127.0.0.1:{port}/";
+        web.NavigationStarting += (_, a) =>
+        {
+            if (a.Uri.StartsWith(origin, StringComparison.OrdinalIgnoreCase) || a.Uri.StartsWith("devtools:", StringComparison.OrdinalIgnoreCase) ||
+                a.Uri.StartsWith("about:", StringComparison.OrdinalIgnoreCase) || a.Uri.StartsWith("data:", StringComparison.OrdinalIgnoreCase)) return;
+            a.Cancel = true;   // the tools stay on their own page; links they show open as a normal tab
+            if (Uri.TryCreate(a.Uri, UriKind.Absolute, out var u) && (u.Scheme == Uri.UriSchemeHttp || u.Scheme == Uri.UriSchemeHttps))
+                _ = Dispatcher.InvokeAsync(() => OpenInNewTabAsync(p, u.AbsoluteUri));
+        };
+        web.NewWindowRequested += (_, a) =>
+        {
+            a.Handled = true;
+            if (Uri.TryCreate(a.Uri, UriKind.Absolute, out var u) && (u.Scheme == Uri.UriSchemeHttp || u.Scheme == Uri.UriSchemeHttps))
+                _ = Dispatcher.InvokeAsync(() => OpenInNewTabAsync(p, u.AbsoluteUri));
+        };
+        web.NavigationCompleted += (_, a) =>
+        {
+            if (a.IsSuccess || _devView != view) return;
+            var page = tab.View?.CoreWebView2;
+            CloseDock();   // the tools page did not load: use the separate window instead
+            page?.OpenDevToolsWindow();
+        };
+        web.Navigate($"{origin}devtools/inspector.html?ws=127.0.0.1:{port}/devtools/page/{targetId}");
+    }
+
+    void CloseDock()
+    {
+        if (DevRow.ActualHeight > 60) _devHeight = DevRow.ActualHeight;
+        _devTab = null;
+        var view = _devView;
+        _devView = null;
+        if (view != null) { DevHost.Children.Remove(view); view.Dispose(); }
+        DevRow.Height = new GridLength(0);
+        DevSplitter.Visibility = Visibility.Collapsed;
+        DevPanel.Visibility = Visibility.Collapsed;
+    }
+
+    void DevClose_Click(object sender, RoutedEventArgs e) => CloseDock();
+
+    void DevPopOut_Click(object sender, RoutedEventArgs e)
+    {
+        var web = _devTab?.View?.CoreWebView2;
+        CloseDock();
+        web?.OpenDevToolsWindow();
+    }
+
+    void DockDevTools_Click(bool on)
+    {
+        _settings.DockDevTools = on;
+        _settings.Save();
+        MessageBox.Show(this, on
+            ? "Developer tools will open inside the window (under the page) from the next time LightBrowser starts.\n\n" +
+              "This opens the browser engine's debugging port on this PC (127.0.0.1, a random port) while the app runs, so other programs on this PC could reach your open pages. Turn it off again if that matters for the accounts you manage."
+            : "Developer tools will open in their own window from the next time LightBrowser starts.",
+            "Developer tools", MessageBoxButton.OK, MessageBoxImage.Information);
     }
 
     // A profile with a proxy never falls back to the default engine: if its own engine cannot start, it throws,
@@ -1031,6 +1176,7 @@ RefreshView();
     void SelectTab(BrowserTab tab)
     {
         if (_current == null) return;
+        if (_devTab != null && _devTab != tab) CloseDock();   // the tools belong to one tab
         foreach (var t in _current.Tabs)
             if (t.View != null)
             {
@@ -1057,6 +1203,7 @@ RefreshView();
 
     void DisposeTab(Profile p, BrowserTab tab)
     {
+        if (tab == _devTab) CloseDock();
         p.Tabs.Remove(tab);
         if (tab.View != null) RetireView(p, tab.View);
         if (p.Active == tab) p.Active = null;
@@ -1148,6 +1295,145 @@ RefreshView();
         await StartNewTabAsync();
     }
 
+    // ---- tab strip: right-click menu, mute button, drag to reorder, pinning ----------------------
+
+    BrowserTab? TabUnder(object? source) =>
+        source is DependencyObject d && ItemsControl.ContainerFromElement(TabList, d) is ListBoxItem { DataContext: BrowserTab t } ? t : null;
+
+    // Right-click on a tab (or on the empty part of the strip) opens the tab menu.
+    void TabList_PreviewMouseRightButtonUp(object sender, MouseButtonEventArgs e)
+    {
+        if (_current is not { } p) return;
+        e.Handled = true;
+        ShowTabMenu(p, TabUnder(e.OriginalSource));
+    }
+
+    void ShowTabMenu(Profile p, BrowserTab? tab)
+    {
+        var menu = new ContextMenu { PlacementTarget = TabList, Placement = System.Windows.Controls.Primitives.PlacementMode.MousePoint };
+        void Item(string header, Action action, string gesture = "", bool enabled = true)
+        {
+            var item = new MenuItem { Header = header, InputGestureText = gesture, IsEnabled = enabled };
+            item.Click += (_, _) => action();
+            menu.Items.Add(item);
+        }
+        Item("New tab", () => _ = StartNewTabAsync(), "Ctrl+T");
+        if (tab != null)
+        {
+            var others = TabOrder.OthersToClose(p.Tabs, tab);
+            var right = TabOrder.RightOfToClose(p.Tabs, tab);
+            Item("Reload", () => { if (tab.View?.CoreWebView2 is { } w) w.Reload(); }, "Ctrl+R", enabled: tab.View?.CoreWebView2 != null);
+            Item("Duplicate", () => _ = NewTabAsync(p, CurrentUrl(tab), tab));
+            Item(tab.IsPinned ? "Unpin tab" : "Pin tab", () => TogglePin(p, tab));
+            Item(tab.IsMuted ? "Unmute tab" : "Mute tab", () => ToggleMute(tab), enabled: tab.View?.CoreWebView2 != null || tab.IsMuted);
+            menu.Items.Add(new Separator());
+            Item("Close tab", () => _ = CloseTabAsync(tab), "Ctrl+W");
+            Item("Close other tabs", () => CloseMany(p, others, tab), enabled: others.Count > 0);
+            Item("Close tabs to the right", () => CloseMany(p, right, tab), enabled: right.Count > 0);
+        }
+        menu.Items.Add(new Separator());
+        Item("Reopen closed tab", () => _ = ReopenClosedTabAsync(), "Ctrl+Shift+T", enabled: CanReopenClosedTab);
+        if (tab != null)
+        {
+            Item("Developer tools", () => { if (tab != ActiveTab) SelectTab(tab); _ = ToggleDevToolsAsync(); }, "F12", enabled: tab.View?.CoreWebView2 != null);
+            var dock = new MenuItem
+            {
+                Header = "Show developer tools inside the window", IsCheckable = true, IsChecked = _settings.DockDevTools,
+                ToolTip = "Opens the engine's debugging port on this PC while the app runs. Takes effect after a restart.",
+            };
+            dock.Click += (_, _) => DockDevTools_Click(dock.IsChecked);
+            menu.Items.Add(dock);
+        }
+        menu.IsOpen = true;
+    }
+
+    void TogglePin(Profile p, BrowserTab tab)
+    {
+        TabOrder.SetPinned(p.Tabs, tab, !tab.IsPinned);
+        if (ActiveTab is { } active) TabList.SelectedItem = active;
+        _dirty = true;
+    }
+
+    // Mutes or unmutes a tab's page. A tab that is not loaded just remembers the choice for when it loads.
+    static void ToggleMute(BrowserTab tab)
+    {
+        if (tab.View?.CoreWebView2 is { } web)
+        {
+            web.IsMuted = !web.IsMuted;
+            tab.IsMuted = web.IsMuted;
+        }
+        else tab.IsMuted = !tab.IsMuted;
+    }
+
+    void Mute_Click(object sender, RoutedEventArgs e)
+    {
+        if ((sender as FrameworkElement)?.DataContext is BrowserTab tab) ToggleMute(tab);
+        e.Handled = true;
+    }
+
+    // Closes several tabs at once ("Close other tabs", "Close tabs to the right"). They can be brought back one by one
+    // with Ctrl+Shift+T (the last ten). If the shown tab was among them, the tab the menu was opened on is shown.
+    void CloseMany(Profile p, List<BrowserTab> tabs, BrowserTab keep)
+    {
+        var activeGoes = ActiveTab != null && tabs.Contains(ActiveTab);
+        foreach (var t in tabs)
+        {
+            RememberClosedTab(p, t);
+            DisposeTab(p, t);
+        }
+        if (p == _current && activeGoes && p.Tabs.Contains(keep)) SelectTab(keep);
+        _dirty = true;
+        UpdateStats();
+    }
+
+    Point _dragFrom;
+    BrowserTab? _dragTab;
+
+    static bool InButton(DependencyObject? d)
+    {
+        while (d != null && d is not ListBoxItem)
+        {
+            if (d is System.Windows.Controls.Primitives.ButtonBase) return true;
+            d = d is Visual or System.Windows.Media.Media3D.Visual3D ? VisualTreeHelper.GetParent(d) : LogicalTreeHelper.GetParent(d);
+        }
+        return false;
+    }
+
+    void TabList_PreviewMouseLeftButtonDown(object sender, MouseButtonEventArgs e)
+    {
+        _dragFrom = e.GetPosition(null);
+        _dragTab = e.OriginalSource is DependencyObject d && !InButton(d) ? TabUnder(e.OriginalSource) : null;
+    }
+
+    void TabList_PreviewMouseMove(object sender, MouseEventArgs e)
+    {
+        if (e.LeftButton != MouseButtonState.Pressed || _dragTab == null) return;
+        var moved = e.GetPosition(null) - _dragFrom;
+        if (Math.Abs(moved.X) < SystemParameters.MinimumHorizontalDragDistance &&
+            Math.Abs(moved.Y) < SystemParameters.MinimumVerticalDragDistance) return;
+        var tab = _dragTab;
+        _dragTab = null;
+        DragDrop.DoDragDrop(TabList, new DataObject(typeof(BrowserTab), tab), DragDropEffects.Move);
+    }
+
+    void TabList_DragOver(object sender, DragEventArgs e)
+    {
+        e.Effects = e.Data.GetDataPresent(typeof(BrowserTab)) ? DragDropEffects.Move : DragDropEffects.None;
+        e.Handled = true;
+    }
+
+    // Dropping a tab on another tab puts it in that place; dropping on the empty part of the strip puts it last.
+    void TabList_Drop(object sender, DragEventArgs e)
+    {
+        if (_current is not { } p || e.Data.GetData(typeof(BrowserTab)) is not BrowserTab tab || !p.Tabs.Contains(tab)) return;
+        e.Handled = true;
+        var target = TabUnder(e.OriginalSource);
+        var to = target == null ? p.Tabs.Count - 1 : p.Tabs.IndexOf(target);
+        if (!TabOrder.Move(p.Tabs, tab, to)) return;
+        if (ActiveTab is { } active) TabList.SelectedItem = active;
+        _dirty = true;
+    }
+
     async void NewTab_Click(object sender, RoutedEventArgs e) => await StartNewTabAsync();
 
     async void CloseTab_Click(object sender, RoutedEventArgs e)
@@ -1201,6 +1487,7 @@ RefreshView();
         tab.View = null;
         tab.PendingUrl = url == "about:blank" ? null : url;
         tab.IsLoading = false;
+        tab.IsPlayingAudio = false;
         var owner = _store.Profiles.FirstOrDefault(pr => pr.Tabs.Contains(tab));
         if (owner != null) RetireView(owner, view);
         else { WebHost.Children.Remove(view); view.Dispose(); }
@@ -1418,7 +1705,7 @@ RefreshView();
         if (inNewTab && _current is { } p)
         {
             var url = Normalize(Address.Text);
-            _ = NewTabAsync(p, url);
+            _ = NewTabAsync(p, url, ActiveTab);
             return;
         }
         ActiveWeb?.Navigate(Normalize(Address.Text));
@@ -1519,7 +1806,7 @@ RefreshView();
         SuggestPopup.IsOpen = false;
         if (inNewTab && _current is { } p)
         {
-            _ = NewTabAsync(p, url);   // the address box then shows the page being replaced, unchanged until the new tab selects
+            _ = NewTabAsync(p, url, ActiveTab);   // the address box then shows the page being replaced, unchanged until the new tab selects
             return;
         }
         Address.Text = url;
@@ -1603,7 +1890,11 @@ RefreshView();
         "  else if (!e.shiftKey && k === 'F4') m = 'w';" +
         "  else if (!e.shiftKey && k.length === 1 && k >= '1' && k <= '9') m = k;" +
         "  else if (e.shiftKey && lk === 't') m = 'z';" +
-        " } else if (!e.ctrlKey && !e.shiftKey && !e.altKey && k === 'F6') m = 'l';" +
+        "  else if (e.shiftKey && (lk === 'i' || lk === 'j')) m = 'i';" +
+        "  else if (e.shiftKey && k === 'PageUp') m = '[';" +
+        "  else if (e.shiftKey && k === 'PageDown') m = ']';" +
+        " } else if (!e.ctrlKey && !e.shiftKey && !e.altKey && k === 'F12') m = 'i';" +
+        " else if (!e.ctrlKey && !e.shiftKey && !e.altKey && k === 'F6') m = 'l';" +
         " else if (e.altKey && !e.ctrlKey && !e.shiftKey && lk === 'd') m = 'l';" +
         " if (m) { e.preventDefault(); window.chrome.webview.postMessage(m); }" +
         "}, true);" +
@@ -1647,7 +1938,7 @@ RefreshView();
     async Task OpenInNewTabAsync(Profile p, string url)
     {
         if (_current != p) return;
-        await NewTabAsync(p, url);
+        await NewTabAsync(p, url, ActiveTab);
     }
 
     bool HandleShortcut(char key)
@@ -1661,12 +1952,43 @@ RefreshView();
             case 'b': ToggleSidebar(); return true;
             case 'h': _ = ShowHistoryAsync(_current); return true;
             case 'r': ActiveWeb?.Reload(); return true;
+            case 'R': _ = HardReloadAsync(); return true;
+            case 'i': _ = ToggleDevToolsAsync(); return true;
+            case '[': MoveActiveTab(-1); return true;
+            case ']': MoveActiveTab(1); return true;
+            case '+' or '-' or '0': Zoom(key); return true;
             case '<': if (ActiveWeb is { CanGoBack: true } back) back.GoBack(); return true;
             case '>': if (ActiveWeb is { CanGoForward: true } forward) forward.GoForward(); return true;
             case 'z': _ = ReopenClosedTabAsync(); return true;
             case 'n' or 'p' or (>= '1' and <= '9'): GoToTab(key); return true;
             default: return false;
         }
+    }
+
+    // Ctrl+Shift+R: reload without using the cache. The DevTools "Page.reload" call is the way WebView2 exposes it.
+    async Task HardReloadAsync()
+    {
+        if (ActiveWeb is not { } web) return;
+        try { await web.CallDevToolsProtocolMethodAsync("Page.reload", "{\"ignoreCache\":true}"); }
+        catch (Exception) { web.Reload(); }
+    }
+
+    // Ctrl+ / Ctrl- / Ctrl+0 when the address bar (not the page) has the focus; inside a page the engine zooms itself.
+    void Zoom(char key)
+    {
+        if (ActiveTab?.View is not { CoreWebView2: not null } view) return;
+        view.ZoomFactor = key == '0' ? 1.0 : TabShortcuts.NextZoom(view.ZoomFactor, zoomIn: key == '+');
+    }
+
+    // Ctrl+Shift+PageUp / PageDown: move the shown tab one step, within its pinned or unpinned part.
+    void MoveActiveTab(int step)
+    {
+        if (_current is not { } p || ActiveTab is not { } tab) return;
+        var at = p.Tabs.IndexOf(tab);
+        if (at < 0 || !TabOrder.Move(p.Tabs, tab, at + step)) return;
+        TabList.SelectedItem = tab;
+        TabList.ScrollIntoView(tab);
+        _dirty = true;
     }
 
     void GoToTab(char action)
@@ -1680,24 +2002,27 @@ RefreshView();
 
     // The last tabs closed in each profile, newest last. Kept per profile, so Ctrl+Shift+T never brings back a page
     // from another client's profile, and only in memory (not saved).
-    readonly Dictionary<string, List<(string Url, string Title)>> _closedTabs = new();
+    readonly Dictionary<string, List<(string Url, string Title, int Index, bool Pinned)>> _closedTabs = new();
     const int MaxClosedTabs = 10;
 
+    // Remembers the tab's address and where it was, so it comes back in the same place (and pinned, if it was).
     void RememberClosedTab(Profile p, BrowserTab tab)
     {
         var url = CurrentUrl(tab);
         if (string.IsNullOrEmpty(url) || url == "about:blank") return;
         if (!_closedTabs.TryGetValue(p.Id, out var list)) _closedTabs[p.Id] = list = new();
-        list.Add((url, tab.Title));
+        list.Add((url, tab.Title, p.Tabs.IndexOf(tab), tab.IsPinned));
         if (list.Count > MaxClosedTabs) list.RemoveAt(0);
     }
+
+    bool CanReopenClosedTab => _current != null && _closedTabs.TryGetValue(_current.Id, out var list) && list.Count > 0;
 
     async Task ReopenClosedTabAsync()
     {
         if (_current is not { } p || !_closedTabs.TryGetValue(p.Id, out var list) || list.Count == 0) return;
-        var (url, _) = list[^1];
+        var (url, _, index, pinned) = list[^1];
         list.RemoveAt(list.Count - 1);
-        await NewTabAsync(p, url);
+        await NewTabAsync(p, url, at: Math.Max(index, 0), pinned: pinned);
     }
 
     void Window_PreviewKeyDown(object sender, KeyEventArgs e)

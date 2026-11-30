@@ -19,6 +19,9 @@ public class Mouse {
   [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h);
   public static void Move(int x, int y) { SetCursorPos(x, y); }
   public static void Click(bool middle) { uint down = middle ? 0x20u : 0x2u, up = middle ? 0x40u : 0x4u; mouse_event(down, 0, 0, 0, UIntPtr.Zero); mouse_event(up, 0, 0, 0, UIntPtr.Zero); }
+  public static void Right() { mouse_event(0x8, 0, 0, 0, UIntPtr.Zero); mouse_event(0x10, 0, 0, 0, UIntPtr.Zero); }
+  public static void Down() { mouse_event(0x2, 0, 0, 0, UIntPtr.Zero); }
+  public static void Up() { mouse_event(0x4, 0, 0, 0, UIntPtr.Zero); }
   public static void Ctrl(bool d) { keybd_event(0x11, 0, d ? 0u : 2u, UIntPtr.Zero); }
 }
 "@
@@ -46,14 +49,36 @@ function By-Id($p, $id) { [System.Windows.Automation.AutomationElement]::FromHan
 function Tabs($p) { $list = By-Id $p 'TabList'; @($list.FindAll('Children', [System.Windows.Automation.Condition]::TrueCondition)) | ForEach-Object { $_.GetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern).Current.IsSelected } }
 function Count($p) { @(Tabs $p).Count }
 function Selected($p) { $i = 0; foreach ($s in (Tabs $p)) { if ($s) { return $i }; $i++ }; -1 }
+function TabItems($p) { @((By-Id $p 'TabList').FindAll('Children', [System.Windows.Automation.Condition]::TrueCondition)) }
+function Names($p) { (TabItems $p | ForEach-Object { $_.Current.Name }) -join '|' }
+function Center($el) { $r = $el.Current.BoundingRectangle; @([int]($r.X + $r.Width / 2), [int]($r.Y + $r.Height / 2)) }
+function Menu-Pick($name) {
+  $cond = New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::NameProperty, $name)
+  for ($i = 0; $i -lt 10; $i++) {
+    $m = [System.Windows.Automation.AutomationElement]::RootElement.FindFirst('Descendants', $cond)
+    if ($m) { try { $m.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke(); Start-Sleep -Milliseconds 900; return $true } catch {} }
+    Start-Sleep -Milliseconds 300
+  }
+  $false
+}
+function Tab-Menu($p, $index, $item) {
+  $c = Center (TabItems $p)[$index]
+  [Mouse]::Move($c[0], $c[1]); Start-Sleep -Milliseconds 300; [Mouse]::Right(); Start-Sleep -Milliseconds 600
+  Menu-Pick $item
+}
 function Keys($k) { [Mouse]::SetForegroundWindow($p.MainWindowHandle) | Out-Null; [System.Windows.Forms.SendKeys]::SendWait($k); Start-Sleep -Milliseconds 900 }
 
 try {
-  $p = Start-Process $Exe -PassThru; Start-Sleep 10
+  $p = Start-Process $Exe -PassThru; Start-Sleep 8
+  $win = [System.Windows.Automation.AutomationElement]::FromHandle($p.MainWindowHandle).GetCurrentPattern([System.Windows.Automation.WindowPattern]::Pattern)
+  if ($win.Current.WindowVisualState -eq 'Minimized') { $win.SetWindowVisualState('Normal') }
+  Start-Sleep 2
   (By-Id $p 'ProfileList').FindAll('Children', [System.Windows.Automation.Condition]::TrueCondition)[0].GetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern).Select()
   Start-Sleep 9
+  $win = [System.Windows.Automation.AutomationElement]::FromHandle($p.MainWindowHandle).GetCurrentPattern([System.Windows.Automation.WindowPattern]::Pattern)
+  if ($win.Current.WindowVisualState -eq 'Minimized') { $win.SetWindowVisualState('Normal') }   # someone else's window may have been used meanwhile
   [Mouse]::SetForegroundWindow($p.MainWindowHandle) | Out-Null; Start-Sleep 1
-  $addr = (By-Id $p 'Address').Current.BoundingRectangle
+  $addr =(By-Id $p 'Address').Current.BoundingRectangle
   $x = [int]($addr.X + 150); $y = [int]($addr.Y + $addr.Height + 70)   # inside the big link at the top of the page
 
   Check 'one tab at the start' ((Count $p) -eq 1) (Count $p)
@@ -95,8 +120,65 @@ try {
   $now = Selected $p
   Keys '^{TAB}'; Check 'Ctrl+Tab works from inside a page' ((Selected $p) -ne $now) "still $(Selected $p)"
   Keys '^1';      Check 'Ctrl+1 works from inside a page' ((Selected $p) -eq 0) (Selected $p)
+
+  'Tab menu: pin, move, drag, mute, close'
+  $before = (Names $p).Split('|')
+  Check 'the tabs have names to tell them apart' (($before | Select-Object -Unique).Count -ge 2) ($before -join '|')
+  $third = $before[2]
+  Check 'the menu opened and Pin tab was picked' (Tab-Menu $p 2 'Pin tab')
+  $after = (Names $p).Split('|')
+  Check 'the pinned tab moved to the front' ($after[0] -eq $third) ($after -join '|')
+  Check 'a pinned tab is narrow' ((TabItems $p)[0].Current.BoundingRectangle.Width -lt (TabItems $p)[1].Current.BoundingRectangle.Width * 0.6) ((TabItems $p)[0].Current.BoundingRectangle.Width)
+  Check 'and keeps its page (still five tabs)' ((Count $p) -eq 5) (Count $p)
+
+  $names = (Names $p).Split('|')
+  $from = Center (TabItems $p)[4]; $to = Center (TabItems $p)[1]
+  [Mouse]::Move($from[0], $from[1]); Start-Sleep -Milliseconds 300; [Mouse]::Down(); Start-Sleep -Milliseconds 200
+  foreach ($step in 1..12) { [Mouse]::Move([int]($from[0] + ($to[0] - $from[0]) * $step / 12), $from[1]); Start-Sleep -Milliseconds 40 }
+  Start-Sleep -Milliseconds 300; [Mouse]::Up(); Start-Sleep -Milliseconds 900
+  $dragged = (Names $p).Split('|')
+  Check 'dragging a tab onto another puts it there' ($dragged[1] -eq $names[4] -and $dragged[0] -eq $names[0]) ($dragged -join '|')
+  Check 'the shown tab is still the same one' (-not ((Selected $p) -lt 0))
+
+  $c = Center (TabItems $p)[3]; [Mouse]::Move($c[0], $c[1]); Start-Sleep -Milliseconds 300; [Mouse]::Click($false); Start-Sleep -Milliseconds 1500
+  $names = (Names $p).Split('|')
+  Keys '^+{PGUP}'
+  $moved = (Names $p).Split('|')
+  Check 'Ctrl+Shift+PageUp moves the shown tab one place left' ($moved[2] -eq $names[3] -and $moved[3] -eq $names[2]) ($moved -join '|')
+  Keys '^+{PGDN}'
+  Check 'Ctrl+Shift+PageDown moves it back' ((Names $p) -eq ($names -join '|')) (Names $p)
+
+  Check 'Mute tab was picked' (Tab-Menu $p 3 'Mute tab')
+  $unmute = (By-Id $p 'TabList').FindFirst('Descendants', (New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::NameProperty, 'Unmute tab')))
+  Check 'the tab now shows its muted speaker' ($null -ne $unmute)
+
+  Check 'Close tabs to the right was picked' (Tab-Menu $p 2 'Close tabs to the right')
+  Check 'it closed the tabs after the third one' ((Count $p) -eq 3) (Count $p)
+  Check 'Close other tabs was picked' (Tab-Menu $p 2 'Close other tabs')
+  Check 'only the pinned tab and the chosen one are left' ((Count $p) -eq 2) (Count $p)
+  Check 'Reopen closed tab was picked' (Tab-Menu $p 1 'Reopen closed tab')
+  Check 'it brought one back' ((Count $p) -eq 3) (Count $p)
+  Check 'Unpin tab was picked' (Tab-Menu $p 0 'Unpin tab')
+  Check 'the tab is full width again' ((TabItems $p)[0].Current.BoundingRectangle.Width -gt (TabItems $p)[1].Current.BoundingRectangle.Width * 0.8) ((TabItems $p)[0].Current.BoundingRectangle.Width)
+
+  'Developer tools'
+  $dev = New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::NameProperty, 'DevTools')
+  function Dev-Window { foreach ($w in [System.Windows.Automation.AutomationElement]::RootElement.FindAll('Children', [System.Windows.Automation.Condition]::TrueCondition)) { if ($w.Current.Name -like 'DevTools*') { return $w } } }
+  Check 'no developer tools window to start with' ($null -eq (Dev-Window))
+  (By-Id $p 'Address').SetFocus(); Start-Sleep -Milliseconds 400
+  Keys '^+i'; Start-Sleep 3
+  $w = Dev-Window
+  Check 'Ctrl+Shift+I opens developer tools' ($null -ne $w)
+  if ($w) { try { $w.GetCurrentPattern([System.Windows.Automation.WindowPattern]::Pattern).Close() } catch {}; Start-Sleep 2 }
+  [Mouse]::SetForegroundWindow($p.MainWindowHandle) | Out-Null; (By-Id $p 'Address').SetFocus(); Start-Sleep -Milliseconds 400
+  Keys '{F12}'; Start-Sleep 3
+  $w = Dev-Window
+  Check 'F12 opens developer tools' ($null -ne $w)
+  if ($w) { try { $w.GetCurrentPattern([System.Windows.Automation.WindowPattern]::Pattern).Close() } catch {}; Start-Sleep 2 }
 }
 finally {
+  if (Test-Path (Join-Path $env:LIGHTBROWSER_HOME 'crash.log')) { 'crash.log:'; Get-Content (Join-Path $env:LIGHTBROWSER_HOME 'crash.log') -Tail 30 }
+  if ($p) { "app still running: $(-not $p.HasExited)" }
   if ($p) { try { $p.Kill() } catch {} }
   Start-Sleep 2
   Stop-Job $server -ErrorAction SilentlyContinue; Remove-Job $server -Force -ErrorAction SilentlyContinue
